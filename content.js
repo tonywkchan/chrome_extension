@@ -1,4 +1,7 @@
 (() => {
+  const PLACEHOLDER_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+  const EMPTY_RESOURCE = 'data:,';
+
   function waitForEvent(target, eventName, timeoutMs) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -70,12 +73,59 @@
     return canvas.toDataURL('image/jpeg', 0.9);
   }
 
+  function sendAssetMessage(url, as) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage({ type: 'fetch-asset', url, as }, (response) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        if (!response || !response.ok) {
+          reject(new Error(response && response.error ? response.error : 'Asset request failed.'));
+          return;
+        }
+        resolve(response.data);
+      });
+    });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('The asset could not be read.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
   async function fetchAsset(url, as) {
-    const response = await chrome.runtime.sendMessage({ type: 'fetch-asset', url, as });
-    if (!response || !response.ok) {
-      throw new Error(response && response.error ? response.error : 'Asset request failed.');
+    if (!url) {
+      throw new Error('The asset URL is empty.');
     }
-    return response.data;
+    if (url.startsWith('data:')) {
+      if (as !== 'text') {
+        return url;
+      }
+      const dataResponse = await fetch(url);
+      return dataResponse.text();
+    }
+
+    try {
+      return await sendAssetMessage(url, as);
+    } catch (backgroundError) {
+      const response = await fetch(url, { credentials: 'include' });
+      if (!response.ok) {
+        throw new Error(`Asset request failed with status ${response.status}.`);
+      }
+      if (as === 'text') {
+        return response.text();
+      }
+      const blob = await response.blob();
+      if (blob.size > 20 * 1024 * 1024) {
+        throw new Error('The asset is larger than 20 MB.');
+      }
+      return blobToDataUrl(blob);
+    }
   }
 
   async function mapLimit(items, limit, callback) {
@@ -98,16 +148,116 @@
     return results;
   }
 
-  function rewriteCssUrls(css, baseUrl) {
-    return css.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/g, (match, quote, value) => {
-      const url = value.trim();
-      if (!url || url.startsWith('data:') || url.startsWith('#') || url.startsWith('about:')) {
-        return match;
+  async function replaceAsync(input, regex, replacer) {
+    let result = '';
+    let lastIndex = 0;
+    let match;
+    regex.lastIndex = 0;
+
+    while ((match = regex.exec(input)) !== null) {
+      result += input.slice(lastIndex, match.index);
+      result += await replacer(match);
+      lastIndex = regex.lastIndex;
+      if (match.index === regex.lastIndex) {
+        regex.lastIndex += 1;
       }
+    }
+
+    return result + input.slice(lastIndex);
+  }
+
+  function resolveUrl(value, baseUrl) {
+    try {
+      return new URL(value, baseUrl).href;
+    } catch (error) {
+      return '';
+    }
+  }
+
+  function sanitizeCss(css) {
+    return css
+      .replace(/@import[^;]*;/gi, '')
+      .replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (match, quote, value) => {
+        const url = value.trim();
+        if (!url || url.startsWith('data:') || url.startsWith('#') || url.startsWith('about:')) {
+          return match;
+        }
+        return `url("${EMPTY_RESOURCE}")`;
+      });
+  }
+
+  async function inlineCss(css, baseUrl, seen) {
+    let result = await replaceAsync(
+      css,
+      /@import\s+(?:url\(\s*)?(['"]?)([^'")]+)\1\s*\)?[^;]*;/gi,
+      async (match) => {
+        const value = match[2].trim();
+        if (value.startsWith('data:')) {
+          return match[0];
+        }
+        const url = resolveUrl(value, baseUrl);
+        if (!url || seen.has(url)) {
+          return '';
+        }
+        seen.add(url);
+        try {
+          const importedCss = await fetchAsset(url, 'text');
+          return await inlineCss(importedCss, url, seen);
+        } catch (error) {
+          return '';
+        }
+      }
+    );
+
+    result = await replaceAsync(
+      result,
+      /url\(\s*(['"]?)(.*?)\1\s*\)/gi,
+      async (match) => {
+        const value = match[2].trim();
+        if (!value || value.startsWith('data:') || value.startsWith('#') || value.startsWith('about:')) {
+          return match[0];
+        }
+        const url = resolveUrl(value, baseUrl);
+        if (!url) {
+          return `url("${EMPTY_RESOURCE}")`;
+        }
+        try {
+          const dataUrl = await fetchAsset(url, 'dataUrl');
+          return `url("${dataUrl}")`;
+        } catch (error) {
+          return `url("${EMPTY_RESOURCE}")`;
+        }
+      }
+    );
+
+    return result;
+  }
+
+  async function inlineStyleElements(clone) {
+    const originalStyles = Array.from(document.querySelectorAll('style'));
+    const cloneStyles = Array.from(clone.querySelectorAll('style'));
+
+    await mapLimit(originalStyles, 4, async (style, index) => {
       try {
-        return `url("${new URL(url, baseUrl).href}")`;
+        cloneStyles[index].textContent = await inlineCss(
+          style.textContent,
+          document.baseURI,
+          new Set()
+        );
       } catch (error) {
-        return match;
+        cloneStyles[index].textContent = sanitizeCss(style.textContent);
+      }
+    });
+
+    const originalStyled = Array.from(document.querySelectorAll('[style]'));
+    const cloneStyled = Array.from(clone.querySelectorAll('[style]'));
+
+    await mapLimit(originalStyled, 4, async (element, index) => {
+      const value = element.getAttribute('style') || '';
+      try {
+        cloneStyled[index].setAttribute('style', await inlineCss(value, document.baseURI, new Set()));
+      } catch (error) {
+        cloneStyled[index].setAttribute('style', sanitizeCss(value));
       }
     });
   }
@@ -119,13 +269,13 @@
     await mapLimit(originalLinks, 4, async (link, index) => {
       try {
         const css = await fetchAsset(link.href, 'text');
+        const inlinedCss = await inlineCss(css, link.href, new Set([link.href]));
         const style = document.createElement('style');
-        style.textContent = rewriteCssUrls(css, link.href);
+        style.textContent = inlinedCss;
         cloneLinks[index].replaceWith(style);
       } catch (error) {
-        return undefined;
+        cloneLinks[index].remove();
       }
-      return undefined;
     });
   }
 
@@ -135,32 +285,107 @@
 
     await mapLimit(originalImages, 4, async (image, index) => {
       const source = image.currentSrc || image.src;
-      if (!source || source.startsWith('data:')) {
+      const cloneImage = cloneImages[index];
+      cloneImage.removeAttribute('srcset');
+      cloneImage.removeAttribute('sizes');
+
+      if (!source) {
         return;
       }
-      try {
-        const dataUrl = await fetchAsset(source, 'dataUrl');
-        cloneImages[index].src = dataUrl;
-        cloneImages[index].removeAttribute('srcset');
-        cloneImages[index].removeAttribute('sizes');
-      } catch (error) {
-        return undefined;
+      if (source.startsWith('data:')) {
+        cloneImage.src = source;
+        return;
       }
-      return undefined;
+
+      try {
+        cloneImage.src = await fetchAsset(source, 'dataUrl');
+      } catch (error) {
+        cloneImage.src = PLACEHOLDER_IMAGE;
+      }
+    });
+  }
+
+  function createPlaceholder(text) {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = text;
+    return paragraph;
+  }
+
+  async function inlineAudio(clone) {
+    const originalAudios = Array.from(document.querySelectorAll('audio'));
+    const cloneAudios = Array.from(clone.querySelectorAll('audio'));
+
+    await mapLimit(originalAudios, 4, async (audio, index) => {
+      const cloneAudio = cloneAudios[index];
+      const sourceElement = audio.querySelector('source');
+      const source = audio.currentSrc || audio.src || (sourceElement ? sourceElement.src : '');
+      cloneAudio.querySelectorAll('source, track').forEach((element) => element.remove());
+
+      if (!source) {
+        cloneAudio.replaceWith(createPlaceholder('Audio unavailable'));
+        return;
+      }
+
+      try {
+        cloneAudio.src = await fetchAsset(source, 'dataUrl');
+      } catch (error) {
+        cloneAudio.replaceWith(createPlaceholder('Audio unavailable'));
+      }
     });
   }
 
   function replaceVideosWithFrames(clone, frames) {
     const cloneVideos = Array.from(clone.querySelectorAll('video'));
-    frames.forEach((frame, index) => {
-      if (!frame.dataUrl || !cloneVideos[index]) {
+    cloneVideos.forEach((video, index) => {
+      const frame = frames[index];
+      if (frame && frame.dataUrl) {
+        const image = document.createElement('img');
+        image.src = frame.dataUrl;
+        image.alt = `Video frame ${index + 1}`;
+        image.style.maxWidth = '100%';
+        video.replaceWith(image);
         return;
       }
-      const image = document.createElement('img');
-      image.src = frame.dataUrl;
-      image.alt = `Video frame ${index + 1}`;
-      image.style.maxWidth = '100%';
-      cloneVideos[index].replaceWith(image);
+      video.replaceWith(createPlaceholder(`Video frame ${index + 1} unavailable`));
+    });
+  }
+
+  function removeExternalResources(clone) {
+    clone.querySelectorAll('script, source, track, link').forEach((element) => element.remove());
+    clone.querySelectorAll('iframe, object, embed').forEach((element) => {
+      element.replaceWith(createPlaceholder('Embedded content unavailable'));
+    });
+    clone.querySelectorAll('[srcset]').forEach((element) => element.removeAttribute('srcset'));
+    clone.querySelectorAll('[poster]').forEach((element) => element.removeAttribute('poster'));
+
+    clone.querySelectorAll('[src]').forEach((element) => {
+      const source = element.getAttribute('src');
+      if (!source || source.startsWith('data:') || source.startsWith('#')) {
+        return;
+      }
+      if (element.tagName === 'IMG' || element.tagName === 'INPUT') {
+        element.setAttribute('src', PLACEHOLDER_IMAGE);
+      } else {
+        element.removeAttribute('src');
+      }
+    });
+
+    clone.querySelectorAll('image, use').forEach((element) => {
+      ['href', 'xlink:href'].forEach((attribute) => {
+        const value = element.getAttribute(attribute);
+        if (value && !value.startsWith('data:') && !value.startsWith('#')) {
+          element.removeAttribute(attribute);
+        }
+      });
+    });
+  }
+
+  function sanitizeRemainingCss(clone) {
+    clone.querySelectorAll('style').forEach((style) => {
+      style.textContent = sanitizeCss(style.textContent);
+    });
+    clone.querySelectorAll('[style]').forEach((element) => {
+      element.setAttribute('style', sanitizeCss(element.getAttribute('style') || ''));
     });
   }
 
@@ -186,9 +411,13 @@
       clone.prepend(base);
     }
 
+    await inlineStyleElements(clone);
     await inlineStylesheets(clone);
     await inlineImages(clone);
+    await inlineAudio(clone);
     replaceVideosWithFrames(clone, frames);
+    removeExternalResources(clone);
+    sanitizeRemainingCss(clone);
 
     const videosToDownload = frames
       .map((frame, index) => ({ ...frame, index }))

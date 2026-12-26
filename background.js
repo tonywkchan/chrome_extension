@@ -78,15 +78,28 @@ function toBase64(buffer) {
   return btoa(binary);
 }
 
+async function requestAsset(url) {
+  let lastError;
+  for (const credentials of ['include', 'omit']) {
+    try {
+      const response = await fetch(url, { credentials });
+      if (response.ok) {
+        return response;
+      }
+      lastError = new Error(`Asset request failed with status ${response.status}.`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('Asset request failed.');
+}
+
 async function fetchAsset(url, as) {
   const parsed = new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Only HTTP and HTTPS assets can be fetched.');
   }
-  const response = await fetch(parsed.href, { credentials: 'include' });
-  if (!response.ok) {
-    throw new Error(`Asset request failed with status ${response.status}.`);
-  }
+  const response = await requestAsset(parsed.href);
   if (as === 'text') {
     return response.text();
   }
