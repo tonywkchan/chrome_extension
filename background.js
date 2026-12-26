@@ -44,7 +44,7 @@ function getActiveTab() {
   });
 }
 
-function sendToTab(tabId, message) {
+function sendMessageToTab(tabId, message) {
   return new Promise((resolve, reject) => {
     chrome.tabs.sendMessage(tabId, message, (response) => {
       if (chrome.runtime.lastError) {
@@ -54,6 +54,30 @@ function sendToTab(tabId, message) {
       resolve(response);
     });
   });
+}
+
+function injectContentScript(tabId) {
+  return new Promise((resolve, reject) => {
+    chrome.scripting.executeScript(
+      { target: { tabId }, files: ['content.js'] },
+      () => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve();
+      }
+    );
+  });
+}
+
+async function sendToTab(tabId, message) {
+  try {
+    return await sendMessageToTab(tabId, message);
+  } catch (error) {
+    await injectContentScript(tabId);
+    return sendMessageToTab(tabId, message);
+  }
 }
 
 function downloadFile(options) {

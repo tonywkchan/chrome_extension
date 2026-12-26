@@ -1,4 +1,9 @@
 (() => {
+  if (globalThis.__webpageSaverLoaded) {
+    return;
+  }
+  globalThis.__webpageSaverLoaded = true;
+
   const PLACEHOLDER_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
   const EMPTY_RESOURCE = 'data:,';
 
