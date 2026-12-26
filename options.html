@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Webpage Saver Options</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 24px;
+        max-width: 520px;
+      }
+      label {
+        display: block;
+        margin: 12px 0;
+      }
+      input[type="text"] {
+        box-sizing: border-box;
+        padding: 6px;
+        width: 100%;
+      }
+      button {
+        margin-top: 12px;
+        padding: 8px 16px;
+      }
+      #status {
+        margin-left: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Webpage Saver Options</h1>
+    <label for="folder">Download subfolder</label>
+    <input id="folder" type="text" placeholder="webpage-saver">
+    <p>
+      Files are saved in this subfolder of Chrome's default download directory.
+      Use a relative path such as <code>saved-pages/2026</code>. Absolute paths are controlled by Chrome.
+    </p>
+    <label>
+      <input id="askWhere" type="checkbox">
+      Ask where to save each file before downloading
+    </label>
+    <button id="save" type="button">Save settings</button>
+    <span id="status" role="status"></span>
+    <script src="options.js"></script>
+  </body>
+</html>
